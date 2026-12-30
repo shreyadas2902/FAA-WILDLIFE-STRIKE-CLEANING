@@ -1,6 +1,3 @@
-# FAA-WILDLIFE-STRIKE-CLEANING
-Cleaning 362,937 FAA wildlife strike reports without making anything up
-
 # What Does a Bird Strike Really Cost? Cleaning the FAA Wildlife Strike Database
 
 When a plane hits a bird, someone can file a report with the FAA: a pilot after a bad landing, an airport biologist, an airline safety office. Those reports go back to 1990, and because so many different people fill them in, the file is full of blanks, free text and labels that don't match.
