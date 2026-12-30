@@ -1,0 +1,1419 @@
+---
+title: "What Does a Bird Strike Really Cost? Cleaning the FAA Wildlife Strike Database"
+author: "Shreya Das"
+date: "15 December 2026"
+format:
+  pdf:
+    pdf-engine: xelatex
+    toc: false
+    number-sections: false
+    geometry:
+      - margin=0.75in
+    fontsize: 10pt
+    colorlinks: true
+    code-block-font-size: \footnotesize
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+    theme: cosmo
+jupyter: python3
+execute:
+  warning: false
+  echo: true
+  fig-width: 7
+  fig-height: 3.4
+---
+
+##  Where this project starts
+
+When a plane hits a bird, the pilot, an airport, or an airline can file a report with the FAA. Those reports have been collected since 1990 into the **National Wildlife Strike Database**, and the public file now has **362,937 rows and 102 columns**. In my proposal I said the data looked like a great candidate for a cleaning project because the reporting is voluntary, the people filling in the forms are very different from each other (a pilot after a bad landing, an airport biologist, an airline safety office), and so the file is full of blanks, free text, and inconsistent labels.
+
+I wanted to know how true that is, so most of this notebook is me poking at the file, finding out what is actually wrong with it, and fixing what can be fixed without making things up. The goal I set for myself is **not** a "perfect" dataset. It is a dataset I can defend: every change is explained, every guess is validated or flagged, and nothing is silently overwritten.
+
+### The five steps I proposed 
+| Step | What I proposed | Section |
+|---|---|---|
+| Housekeeping | Things every later step depends on (whitespace, blank strings, mixed data types) | A |
+| 1 | Audit missing values, especially costs and damage levels | Step 1 |
+| 2 | Standardize species labels and build a simple taxonomy | Step 2 |
+| 3 | Pull structure out of the free-text `REMARKS` field | Step 3 |
+| 4 | Clean dates, times, airports, coordinates, and operators | Step 4 |
+| 5 | Select columns, handle outliers, fix data types, save a clean file | Step 5 |
+
+After the five steps there is a short section where I use the cleaned data to answer a couple of the questions from my proposal, mostly to check that the cleaning was worth it.
+
+### The questions I want the cleaned data to support
+
+1. Which species groups and flight phases are linked to more serious damage and, where costs are reported, to higher repair costs?
+2. How do strikes vary by season, time of day, and year, and how much of any trend might come from changes in who reports?
+3. Which airports and operators show up most, and what can (and cannot) be said from raw counts?
+
+
+```{python}
+# ---------------------------------------------------------------------------
+# Setup: imports, display options, and plotting style
+# ---------------------------------------------------------------------------
+import re
+import difflib
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from IPython.display import display
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+# Keep printed tables narrow enough to read on a page.
+pd.set_option("display.width", 110)
+pd.set_option("display.max_columns", 30)
+pd.set_option("display.max_colwidth", 70)
+pd.set_option("display.float_format", lambda v: f"{v:,.2f}")
+
+# One small, consistent style for all charts.
+sns.set_theme(style="whitegrid", font_scale=0.9)
+TEAL, ORANGE, GREY, RED = "#1f6f78", "#d9822b", "#8a8f94", "#b5473a"
+plt.rcParams.update({"figure.dpi": 110, "axes.titleweight": "bold", "axes.titlesize": 11})
+
+# Where the data lives.
+DATA_PATH = Path("Public.xlsx")
+CACHE_PATH = Path("faa_raw_cache.pkl")
+
+print("pandas", pd.__version__, "| numpy", np.__version__)
+```
+
+## 1. Overview of the data
+
+### Source and citation
+
+The data come from the **FAA National Wildlife Strike Database (NWSD)**, which the FAA's Office of Airport Safety and Standards maintains together with USDA Wildlife Services.
+
+* **Where to get it:** <https://wildlife.faa.gov> (search page with Excel export, and a full download).
+* **Data dictionary:** <https://wildlife.faa.gov/assets/fieldlist.pdf>. This lists every column and explains the codes (for example, what `M`, `S`, and `D` mean in the damage field).
+* **Suggested citation:** Federal Aviation Administration. (2026). *National Wildlife Strike Database* [Data set]. U.S. Department of Transportation. https://wildlife.faa.gov. I used the full workbook `Public.xlsx` (records through 4 December 2026), accessed in December 2026.
+* **Important caveat from the FAA itself:** strike reporting is *voluntary*, so the database only holds what airlines, airports, pilots, and others chose to send in. That means counts are not true strike rates, and I'll keep that in mind for the whole notebook.
+
+### What is one row?
+
+One row is one reported strike (or, in a few cases, one species within a multi-species strike). Columns describe *when and where* it happened, *which aircraft and operator* were involved, *what animal* it was, *how much damage* was done, *what it cost*, and a free-text `REMARKS` field that a person typed in.
+
+### Loading the file
+
+The Excel file is large, so I read it once and cache it. I keep an untouched copy called `raw` and do all of my cleaning on a separate copy, so I can always compare before and after.
+
+```{python}
+def load_raw(data_path: Path = DATA_PATH, cache_path: Path = CACHE_PATH) -> pd.DataFrame:
+    """Read the FAA workbook (slow, ~3 min) or load the pickle cache if it exists."""
+    if cache_path.exists():
+        return pd.read_pickle(cache_path)
+    frame = pd.read_excel(data_path, engine="openpyxl")
+    frame.to_pickle(cache_path)          # cache so the next run is fast
+    return frame
+
+
+raw = load_raw()
+print(f"Rows: {raw.shape[0]:,}   Columns: {raw.shape[1]}")
+print(f"Approx. memory: {raw.memory_usage(deep=True).sum() / 1e6:,.0f} MB")
+```
+
+### First look
+
+Here are the first few rows, limited to some of the more interesting columns so the table fits on the page. A few things already stand out to me: the early rows have no `TIME`, the operator is spelled out in capital letters, and the `AIRCRAFT` strings look like they came from a pick-list rather than free typing.
+
+```{python}
+first_look_cols = ["INDEX_NR", "INCIDENT_DATE", "TIME", "AIRPORT_ID", "STATE", "OPERATOR",
+                   "AIRCRAFT", "PHASE_OF_FLIGHT", "SPECIES", "DAMAGE_LEVEL", "COST_REPAIRS"]
+display(raw[first_look_cols].head(6))
+```
+
+```{python}
+# A compact fact sheet about the raw file.
+facts = pd.Series({
+    "Rows (reported strikes)": f"{len(raw):,}",
+    "Columns": raw.shape[1],
+    "First year / last year": f"{raw['INCIDENT_YEAR'].min()} / {raw['INCIDENT_YEAR'].max()}  (2026 is a partial year)",
+    "Distinct airport codes": f"{raw['AIRPORT_ID'].nunique():,}",
+    "Distinct operator names": f"{raw['OPERATOR'].nunique():,}",
+    "Distinct species labels": f"{raw['SPECIES'].nunique():,}",
+}, name="Raw file")
+display(facts.to_frame())
+
+print("\nColumn data types as read by pandas:")
+print(raw.dtypes.astype(str).value_counts().to_string())
+```
+
+### How much is missing, naively?
+
+Before I clean anything, I want a baseline: the share of missing values per column according to plain `isna()`. I'm calling this "naive" because I already suspect some blanks are hiding as empty strings or placeholder values (`UNKNOWN`, `ZZZZ`), which `isna()` will not catch. I'll come back to this after the housekeeping step to see how much the picture changes.
+
+```{python}
+naive_missing = raw.isna().mean().mul(100).sort_values(ascending=False)
+
+fig, ax = plt.subplots(figsize=(7.2, 6.2))
+top = naive_missing.head(30)[::-1]
+ax.barh(top.index, top.values, color=TEAL)
+ax.set_xlabel("% of rows missing (plain isna())")
+ax.set_title("Raw file: the 30 columns with the most missing values")
+ax.set_xlim(0, 100)
+plt.tight_layout()
+plt.show()
+
+print("Columns that are more than 90% empty:", (naive_missing > 90).sum(), "of", raw.shape[1])
+```
+
+**What I take from this.** Many of the 102 columns are almost empty. A lot of them are the part-by-part damage flags (`DAM_ENG3`, `STR_ENG4`, and so on), which are empty simply because most aircraft have two engines, so that is not a data quality problem. The interesting ones are the columns I care about for my questions: the cost fields are around 98% empty, `AOS` (hours out of service) is about 95% empty, `SPEED` is missing for about 69% of the rows and `HEIGHT` for about 51%. That is what makes this project more than a "run `dropna()`" exercise: if I dropped every row with a missing value I would be left with almost nothing.
+
+### Things I noticed that need a closer look
+
+This is the list of suspicious things I found while profiling. I'll deal with each one in the step where it fits.
+
+| What I saw | Why it matters |
+|---|---|
+| `TIME` has thousands of cells that contain only spaces | These are not `NaN`, so `isna()` misses them |
+| `DAMAGE_LEVEL` is blank for about 35% of rows | Blank could mean "no damage" or "nobody wrote it down" |
+| Repair cost exists for only about 1.5% of rows | Any cost analysis only covers a small, probably biased subset |
+| About 40% of strikes (143,709 rows) have a generic species label ("Unknown bird - small") | Hard to say anything about species |
+| `AIRPORT_ID` is `ZZZZ` for about 49,000 rows | That is a placeholder, not an airport |
+| `LATITUDE` / `LONGITUDE` have a few text values | Mixed data types in a numeric column |
+| `OPERATOR` has `1US AIRWAYS` next to `US AIRWAYS` | The same airline counted as two |
+| `SPECIES_ID` shows a huge number for squirrels | Looks like a spreadsheet conversion accident |
+
+* * *
+## A. Housekeeping: fixing the things every later step depends on
+
+Before the "real" steps, there are some boring problems that would quietly break everything else. I want to deal with them first, in one place, so I don't have to repeat the fix inside every step.
+
+### A.1 Do any columns mix data types?
+
+Pandas reads a column as `object` when it finds more than one kind of value, and that is exactly where hidden problems live. The helper below lists, for each non-numeric column, which Python types are hiding inside it.
+
+```{python}
+def type_profile(frame: pd.DataFrame) -> pd.DataFrame:
+    """For each non-numeric column, list the Python types found among its non-null values."""
+    rows = []
+    for col in frame.columns:
+        if pd.api.types.is_numeric_dtype(frame[col]) or pd.api.types.is_bool_dtype(frame[col]):
+            continue
+        type_counts = frame[col].dropna().map(lambda v: type(v).__name__).value_counts()
+        rows.append({"column": col, "n_types": len(type_counts),
+                     "types_found": ", ".join(f"{k}={v:,}" for k, v in type_counts.items())})
+    return pd.DataFrame(rows)
+
+
+profile = type_profile(raw)
+mixed = profile[profile["n_types"] > 1].drop(columns="n_types").reset_index(drop=True)
+print(f"Non-numeric columns: {len(profile)}   of which mix several Python types: {len(mixed)}")
+display(mixed)
+```
+
+I did not expect this many. Looking at the examples, there are really three different situations hiding in this table:
+
+1. **Codes that look like numbers.** Columns like `RUNWAY` (`'18R'` next to `9`), `FLT` (flight numbers), `AMA`, `NUM_SEEN`, and `NUM_STRUCK` store the *same kind of thing* as text in some rows and as a number in others, because Excel converts anything that looks numeric. These are labels, not quantities, so the right fix is to make the whole column text.
+2. **Coordinates.** `LATITUDE` and `LONGITUDE` should be numbers, and a handful of rows contain text. That needs a dedicated fix (Step 4), because turning the whole column into text would be the wrong direction.
+3. **A corrupted ID column.** `SPECIES_ID` contains some gigantic integers. I'll come back to those in Step 2.
+
+So my generic cleanup below skips the two coordinate columns and converts everything else that is mixed into clean text.
+
+### A.2 Make text columns consistent, strip spaces, and turn blanks into real missing values
+
+Fixed-width exports often pad text with spaces, and a cell that is only spaces looks empty to a human but is *not* missing to pandas. The function below does three things for every text-like column and records how many cells it touched, so the effect is visible rather than silent:
+
+1. converts stray numbers to text (`9` becomes `'9'`; a float like `1768.0` becomes `'1768'`),
+2. strips leading and trailing whitespace,
+3. converts empty strings into real `NaN`.
+
+```{python}
+NUMERIC_BUT_DIRTY = ("LATITUDE", "LONGITUDE")   # fixed properly in Step 4
+
+
+def _as_text(value):
+    """Turn numbers that were read from a text-like column back into text; leave text and NaN alone."""
+    if isinstance(value, str) or pd.isna(value):
+        return value
+    if isinstance(value, (float, np.floating)) and float(value).is_integer():
+        return str(int(value))          # 1768.0 -> '1768'
+    return str(value)
+
+
+def tidy_text_columns(frame: pd.DataFrame, skip=NUMERIC_BUT_DIRTY):
+    """Coerce to text, strip whitespace, and turn empty strings into NaN in every text-like column.
+
+    Returns the cleaned copy plus a log of how many cells changed per column.
+    """
+    out = frame.copy()
+    log = []
+    for col in out.columns:
+        s = out[col]
+        if col in skip or pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
+            continue
+        n_not_text = int(s.dropna().map(lambda v: not isinstance(v, str)).sum())
+        if n_not_text:
+            s = s.map(_as_text)
+        s = pd.Series(s, dtype="object")
+        stripped = s.str.strip()
+        n_trimmed = int((s.notna() & (stripped != s)).sum())
+        n_blank = int((stripped == "").sum())
+        out[col] = stripped.replace("", np.nan)
+        if n_not_text or n_trimmed or n_blank:
+            log.append({"column": col, "numbers_to_text": n_not_text,
+                        "cells_trimmed": n_trimmed, "blank_strings_to_NaN": n_blank})
+    return out, pd.DataFrame(log).sort_values("cells_trimmed", ascending=False).reset_index(drop=True)
+
+
+df, tidy_log = tidy_text_columns(raw)
+display(tidy_log.head(14))
+```
+
+**Observations.**
+
+* `AC_CLASS` was stored as `'A  '` (a letter plus two spaces) in about 260,000 rows. Anyone grouping by that column without stripping would have seen `'A  '` and `'A'` as different values.
+* `TIME` had roughly 35,500 cells that were nothing but spaces. This is the clearest example of *hidden missingness*: they were not `NaN`, so my first missingness chart under-counted the problem.
+* `REMARKS`, `COMMENTS`, `AIRCRAFT`, `OPERATOR`, and `SPECIES` also carried stray spaces. The species ones matter for Step 2, because they could split one species into two labels.
+* `RUNWAY`, `FLT`, `AMA`, and the "number of birds" columns had many numbers that were converted back to text.
+
+I deliberately did **not** touch capitalization, abbreviations, or wording. Fixing spaces and types is safe; changing wording is a judgment call that I want to make in the step where it belongs.
+
+### A.3 Did the missingness picture change?
+
+Now that blanks are real `NaN`s, here is how the missing percentages changed for the columns I care about.
+
+```{python}
+compare_cols = ["TIME", "TIME_OF_DAY", "PHASE_OF_FLIGHT", "DAMAGE_LEVEL", "HEIGHT", "SPEED",
+                "REG", "FLT", "REMARKS", "COMMENTS", "AOS", "COST_REPAIRS", "COST_OTHER"]
+before = raw[compare_cols].isna().mean().mul(100)
+after = df[compare_cols].isna().mean().mul(100)
+missing_compare = pd.DataFrame({"missing_before_%": before, "missing_after_%": after})
+missing_compare["change_pts"] = missing_compare["missing_after_%"] - missing_compare["missing_before_%"]
+display(missing_compare.sort_values("change_pts", ascending=False))
+```
+
+Only `TIME` really moves (about +10 percentage points: the whitespace cells), which tells me the problem was real but contained. I'm now fairly confident that the formatting problems are handled, and that what's left is about *meaning*, not formatting. From here on I work in `df`, and `raw` stays untouched for before/after comparisons.
+
+* * *
+## Step 1. Auditing missing values (especially damage and costs)
+
+My proposal said the cost fields are probably blank for most strikes and that a blank could mean three different things: *no damage*, *damage but nobody estimated a cost*, or *never reported*. The first thing to do is test whether that is true, because if "blank" means different things in different rows, then deleting rows or filling zeros would both be wrong.
+
+### 1.1 Is the missingness random? Look at it over time.
+
+If missing values were random noise, I would expect the blank rates to wander around a constant level. If they trend with time, something changed in how people report. The chart uses four indicators that I suspect are tied to reporting behaviour:
+
+* `DAMAGE_LEVEL` is blank,
+* `PHASE_OF_FLIGHT` is blank,
+* the operator is the placeholder `UNKNOWN`,
+* a repair cost was reported, **among strikes that did record some damage** (a fairer denominator than all strikes, since a strike with no damage has no reason to carry a cost).
+
+```{python}
+DAMAGED_LEVELS = ["M", "M?", "S", "D"]     # minor, minor-undetermined, substantial, destroyed (from the FAA dictionary)
+
+year = df["INCIDENT_YEAR"]
+by_year = pd.DataFrame({
+    "Damage level blank": df["DAMAGE_LEVEL"].isna().groupby(year).mean() * 100,
+    "Phase of flight blank": df["PHASE_OF_FLIGHT"].isna().groupby(year).mean() * 100,
+    "Operator = UNKNOWN": (df["OPERATOR"] == "UNKNOWN").groupby(year).mean() * 100,
+})
+damaged_rows = df["DAMAGE_LEVEL"].isin(DAMAGED_LEVELS)
+cost_given_damage = (df.loc[damaged_rows, "COST_REPAIRS"].notna()
+                     .groupby(year[damaged_rows]).mean() * 100)
+
+cost_all = df["COST_REPAIRS"].notna().groupby(year).mean() * 100
+
+fig, axes = plt.subplots(1, 2, figsize=(7.4, 3.3))
+by_year.plot(ax=axes[0], color=[TEAL, ORANGE, GREY], lw=1.8)
+axes[0].set_title("Blank / placeholder rates by year")
+axes[0].set_ylabel("% of that year's strikes")
+axes[0].set_xlabel("")
+axes[0].legend(fontsize=7, frameon=False)
+
+cost_given_damage.plot(ax=axes[1], color=RED, lw=1.8, label="among strikes with known damage")
+cost_all.plot(ax=axes[1], color=GREY, lw=1.8, ls="--", label="among all strikes")
+axes[1].set_title("Repair cost reported")
+axes[1].set_ylabel("% with a cost")
+axes[1].set_xlabel("")
+axes[1].legend(fontsize=7, frameon=False)
+plt.tight_layout()
+plt.show()
+
+# The same story in numbers: average yearly rate in the 1990s vs the most recent decade.
+periods = pd.DataFrame({
+    "Damage level blank": by_year["Damage level blank"],
+    "Phase of flight blank": by_year["Phase of flight blank"],
+    "Operator = UNKNOWN": by_year["Operator = UNKNOWN"],
+    "Cost reported (all strikes)": cost_all,
+    "Cost reported (known-damage strikes)": cost_given_damage,
+})
+display(pd.DataFrame({"1990-1999": periods.loc[1990:1999].mean(),
+                      "2015-2025": periods.loc[2015:2025].mean()}).round(1))
+```
+
+**Interpretation.** The missingness is **not random**: it moves with time. The share of strikes with a blank damage level more than doubled between the 1990s and the 2015-2025 period, and the unknown operator and blank phase of flight rose too. The cost story is more subtle. Among strikes with *known* damage, the share carrying a cost estimate did not fall, but among *all* strikes it dropped a lot, because the database now contains many more reports that are harmless or have unknown damage, and those almost never carry a cost. My reading (and it is only a reading, I can't prove it from the file) is that reports from airports, which often don't know the damage or the operator, make up a growing share of the database. For me this has a practical consequence: **any trend in raw counts or "average cost per strike" could be a reporting artifact**, so I shouldn't over-interpret trends later without saying so.
+
+### 1.2 What does a blank `DAMAGE_LEVEL` actually mean?
+
+The FAA dictionary says the damage field is *"selected by the Database Manager"* and lists `N` (none), `M` (minor), `M?` (damaged but extent unknown), `S` (substantial), and `D` (destroyed), plus **blank = unknown**. If blank really means "unknown" and not "none", then blank rows should look *different* from `N` rows. A simple way to check: how often do the free-text remarks literally say "no damage" in each group? If blank rows were really "no damage", they should say so about as often as the `N` rows do.
+
+```{python}
+# Normalized remarks (collapsed whitespace) used here and again in Step 3.
+df["remarks_clean"] = (df["REMARKS"].fillna("").str.replace(r"\s+", " ", regex=True).str.strip()
+                       .replace("", np.nan))
+remarks_lower = df["remarks_clean"].fillna("").str.lower()
+
+says_no_damage = remarks_lower.str.contains(r"\bno (?:aircraft |a/c )?(?:damage|dmg)\b", regex=True)
+any_dam_flag = df.filter(like="DAM_").fillna(0).gt(0).any(axis=1)
+
+evidence = (pd.DataFrame({
+    "level": df["DAMAGE_LEVEL"].fillna("(blank)"),
+    "remarks say 'no damage'": says_no_damage,
+    "has a repair cost": df["COST_REPAIRS"].notna(),
+    "has remarks at all": df["remarks_clean"].notna(),
+}).groupby("level").agg(rows=("level", "size"),
+                        **{c: (c, "mean") for c in ["remarks say 'no damage'", "has a repair cost",
+                                                    "has remarks at all"]}))
+for c in evidence.columns[1:]:
+    evidence[c] = evidence[c] * 100
+display(evidence.round(1).rename(columns={"remarks say 'no damage'": "% remarks say 'no damage'",
+                                          "has a repair cost": "% with repair cost",
+                                          "has remarks at all": "% with any remarks"}))
+```
+
+**Interpretation.** About 45% of the `N` rows say "no damage" in their remarks, while only about 3% of the blank rows do (about the same low rate as the rows with real damage). So blank does **not** behave like "no damage": the people who filled in `N` often said so in words, and the blank ones didn't. It looks like "nobody decided", which is exactly what the FAA dictionary says. This matters a lot: if I had treated blank as "no damage" (a tempting shortcut, since it is the most common known outcome), I would have mixed about 128,000 *unknown* strikes with the 212,000 known-harmless ones and badly understated the damage rate.
+
+(Later, in Step 3, I'll test whether the remarks can safely tell us the answer for *some* of the blank rows.)
+
+I'll create a clean version of the damage column that keeps these cases separate, plus a simple yes/no `damaged` indicator that is only defined where the level is actually known.
+
+```{python}
+# Ordered, readable version of the FAA damage codes. Blank stays blank (unknown).
+damage_labels = {"N": "None", "M": "Minor", "M?": "Damaged, extent unknown", "S": "Substantial", "D": "Destroyed"}
+df["damage_level_reported"] = df["DAMAGE_LEVEL"].map(damage_labels)
+
+# True / False only where the FAA actually recorded a level; <NA> when unknown.
+df["damaged"] = pd.Series(pd.NA, index=df.index, dtype="boolean")
+df.loc[df["DAMAGE_LEVEL"] == "N", "damaged"] = False
+df.loc[df["DAMAGE_LEVEL"].isin(DAMAGED_LEVELS), "damaged"] = True
+
+print(df["damage_level_reported"].value_counts(dropna=False).to_string())
+print("\ndamaged indicator:", df["damaged"].value_counts(dropna=False).to_dict())
+```
+
+### 1.3 What about the costs?
+
+Only about 1.5% of the strikes have a repair cost. Before deciding anything, I want to know *who* reports a cost. If the reported subset looks like the full population of damaged strikes, I can generalize from it. If not, I need to warn myself.
+
+```{python}
+dmg_known = df["DAMAGE_LEVEL"].notna()
+cost_table = (df.assign(level=df["DAMAGE_LEVEL"].fillna("(blank)"),
+                        has_cost=df["COST_REPAIRS"].notna())
+              .groupby("level")
+              .agg(rows=("level", "size"), with_cost=("has_cost", "sum")))
+cost_table["% with a cost"] = cost_table["with_cost"] / cost_table["rows"] * 100
+display(cost_table.loc[["N", "M", "M?", "S", "D", "(blank)"]].round(1))
+
+# Severity mix of damaged strikes WITH vs WITHOUT a reported cost.
+dm = df[damaged_rows]
+mix = (pd.crosstab(dm["DAMAGE_LEVEL"], dm["COST_REPAIRS"].notna(), normalize="columns") * 100).round(1)
+mix.columns = ["no cost reported (% of group)", "cost reported (% of group)"]
+print("Severity mix of damaged strikes, by whether a cost was reported:")
+display(mix.loc[["M", "M?", "S", "D"]])
+```
+
+**Interpretation.** Cost reporting is tied to severity: about 38-39% of substantial and destroyed strikes carry a cost, compared with about 24% of minor ones, and no strike labelled "no damage" has one except for 32 odd cases (I look at those below). Looking at the severity mix, substantial damage makes up about 31% of the strikes that report a cost but only 16% of the damaged strikes that don't, so the reported subset is skewed towards the more serious cases. That makes the missingness *informative* (statisticians call this "not missing at random"). Filling the blanks with a typical value, or with zero, would **invent** hundreds of thousands of numbers that nobody ever reported. So my decision is:
+
+* **Do not impute costs and do not fill zeros.** Costs are analysed only for strikes that reported one, and I'll say so every time I use them.
+* Use `damaged` / damage level (known for about 65% of rows) as the main outcome for "how bad was it", since it has far more coverage.
+* Keep a clear label for *why* a cost is missing, so I can still count the cases.
+
+```{python}
+# Why is the cost missing? Four mutually exclusive reasons, kept as a labelled column.
+has_cost = df["COST_REPAIRS"].notna() | df["COST_OTHER"].notna()
+is_damaged = df["damaged"].eq(True).fillna(False).to_numpy(dtype=bool)      # <NA> -> not "known damaged"
+is_undamaged = df["damaged"].eq(False).fillna(False).to_numpy(dtype=bool)
+df["cost_status"] = np.select(
+    [has_cost.to_numpy(), is_damaged, is_undamaged],
+    ["cost reported", "damaged, no cost given", "no damage, no cost"],
+    default="damage unknown, no cost")
+
+print(df["cost_status"].value_counts().to_string())
+```
+
+### 1.4 Inflation, other costs, and time out of service
+
+The FAA includes `COST_REPAIRS_INFL_ADJ` and `COST_OTHER_INFL_ADJ`, which are "adjusted to the most recent year" using the Consumer Price Index. Because I want to compare a 1995 cost with a 2025 cost, I need those. Before I trust them I check two things: they exist exactly where the raw costs exist, and the adjustment factor behaves sensibly over time (large for old strikes, about 1.0 for recent ones).
+
+```{python}
+print("Raw repair cost present:           ", f"{df['COST_REPAIRS'].notna().sum():,}")
+print("Adjusted repair cost present:      ", f"{df['COST_REPAIRS_INFL_ADJ'].notna().sum():,}")
+print("Adjusted but no raw (should be 0): ", int((df['COST_REPAIRS_INFL_ADJ'].notna() & df['COST_REPAIRS'].isna()).sum()))
+
+factor = (df["COST_REPAIRS_INFL_ADJ"] / df["COST_REPAIRS"]).groupby(year).median()
+display(factor.loc[[1990, 1995, 2000, 2005, 2010, 2015, 2020, 2024, 2025, 2026]]
+        .round(2).rename("median adjustment factor").to_frame().T)
+```
+
+The adjusted fields exist exactly where the raw ones do, and the factor falls smoothly from about 2.5 for the oldest strikes to 1.0 for 2025 and 2026, which is what a CPI adjustment should do. I'll use the adjusted versions for any comparison across years, and I'll build one combined number (repairs + other costs, which the dictionary says can include lost revenue, hotel bills for passengers, and fuel dumped). I'm using `min_count=1` so that a row with *neither* cost stays missing instead of becoming 0.
+
+```{python}
+df["cost_repairs_adj"] = df["COST_REPAIRS_INFL_ADJ"]
+df["cost_other_adj"] = df["COST_OTHER_INFL_ADJ"]
+# min_count=1: sum is NaN (not 0) when both parts are missing.
+df["cost_total_adj"] = df[["cost_repairs_adj", "cost_other_adj"]].sum(axis=1, min_count=1)
+df["aos_hours"] = df["AOS"]          # hours out of service, blank when unknown
+
+summary = df[["cost_repairs_adj", "cost_other_adj", "cost_total_adj", "aos_hours"]].describe().T
+display(summary[["count", "min", "50%", "mean", "max"]].round(0))
+```
+
+### 1.5 Outliers in cost: real catastrophes or typing mistakes?
+
+The maximum repair cost is 60 million dollars, which looks like either a typo or a very bad day. I shouldn't remove high values just because they are high. The way to find out is to read the strikes behind the biggest numbers.
+
+```{python}
+top_costs = (df.nlargest(8, "COST_REPAIRS")
+             [["INCIDENT_YEAR", "OPERATOR", "AIRCRAFT", "SPECIES", "DAMAGE_LEVEL", "COST_REPAIRS"]]
+             .assign(remarks_start=df["remarks_clean"].str[:90]))
+display(top_costs)
+```
+
+These look like **real, serious events**, not typos. The 2009 US Airways A-320 row with a 36-million-dollar repair bill is the "Miracle on the Hudson" (the remarks cite an NTSB accident number), and the other rows are substantial or destroyed aircraft with remarks describing multiple strikes, engine problems or running off the runway. So the extreme values are *true*, and deleting them would remove exactly the cases that matter most for a cost analysis. My rule is therefore: **keep them, but flag them**, and when I analyse costs later use a log scale and medians.
+
+For the flag I use the standard "1.5 × IQR" rule on the *log* of the cost, applied within each damage level, because a "high" cost for a minor strike is not the same as a "high" cost for a destroyed aircraft.
+
+```{python}
+def flag_log_iqr_outliers(values: pd.Series, groups: pd.Series, k: float = 1.5) -> pd.Series:
+    """Flag values far outside the typical range of their own group, measured on a log10 scale."""
+    logged = np.log10(values.where(values > 0))
+    q1 = logged.groupby(groups).transform(lambda x: x.quantile(0.25))
+    q3 = logged.groupby(groups).transform(lambda x: x.quantile(0.75))
+    iqr = q3 - q1
+    return ((logged < q1 - k * iqr) | (logged > q3 + k * iqr)).fillna(False)
+
+
+df["cost_outlier"] = flag_log_iqr_outliers(df["cost_repairs_adj"], df["DAMAGE_LEVEL"].fillna("(blank)"))
+
+# Contradiction: a repair cost on a strike the FAA labelled "no damage".
+df["cost_damage_conflict"] = df["cost_repairs_adj"].notna() & df["DAMAGE_LEVEL"].eq("N")
+
+print("Flagged cost outliers (within damage level):", int(df["cost_outlier"].sum()))
+print("Costs on strikes labelled 'no damage':      ", int(df["cost_damage_conflict"].sum()))
+
+fig, ax = plt.subplots(figsize=(6.6, 3.4))
+order = [l for l in ["N", "M", "M?", "S", "D"] if (df["DAMAGE_LEVEL"] == l).any()]
+sns.boxplot(data=df[df["cost_repairs_adj"].notna()], x="DAMAGE_LEVEL", y="cost_repairs_adj",
+            order=order, color="#cfe3e5", fliersize=2, linewidth=1, ax=ax)
+ax.set_yscale("log")
+ax.set_ylabel("Repair cost, inflation-adjusted (US$, log scale)")
+ax.set_xlabel("FAA damage level (N=none, M=minor, M?=unknown extent, S=substantial, D=destroyed)")
+ax.set_title("Repair cost rises with damage severity, but with a huge spread")
+plt.tight_layout()
+plt.show()
+```
+
+**Interpretation.**
+
+* The boxplot is a nice sanity check on the data itself: the typical cost climbs with severity (minor < substantial < destroyed), which is what we'd expect if the numbers are meaningful.
+* The 32 strikes with a cost but a "no damage" level are a **contradiction** in the data. When I read some of them, they are mixed: a few are real (an aborted takeoff that burned out the brakes, with no damage to the aircraft from the bird itself), and others look like inconsistent entries. Since I can't tell which is which for all 32, I flag them (`cost_damage_conflict`) and don't delete or "fix" them.
+* The cost outlier flag lets me later run the analysis both with and without extreme values and report both.
+
+### Step 1: what changed
+
+| New column | Meaning |
+|---|---|
+| `damage_level_reported` | Readable damage label; **blank stays blank** (unknown) |
+| `damaged` | True/False only where the level is known |
+| `cost_status` | Four reasons a cost is or isn't there |
+| `cost_repairs_adj`, `cost_other_adj`, `cost_total_adj` | Inflation-adjusted costs; missing stays missing |
+| `aos_hours` | Hours out of service |
+| `cost_outlier`, `cost_damage_conflict` | Flags, not deletions |
+
+* * *
+## Step 2. Species: from 973 messy labels to something I can analyse
+
+`SPECIES` is the most interesting column in the file and also one of the messiest. It has **973 distinct labels**, from "Mourning dove" to "Unknown bird - medium" to "Tree squirrels". If I group by it directly, almost every group would be too small to say anything, and the biggest "species" would be a placeholder.
+
+I want to do three things: (1) see what is actually wrong, (2) fix the plain formatting problems, and (3) build a small, defensible hierarchy of **taxonomic groups** (gulls, raptors, waterfowl, and so on) so I can compare like with like.
+
+### 2.1 What is wrong with it?
+
+```{python}
+sp_raw = df["SPECIES"]
+print("Distinct labels (as stored):        ", sp_raw.nunique())
+print("Distinct labels after trimming:     ", sp_raw.str.strip().nunique())
+print("Labels with leading/trailing spaces:", int((sp_raw.dropna().str.strip() != sp_raw.dropna()).sum()), "rows (already fixed in housekeeping)")
+
+is_unknown = df["SPECIES"].str.lower().str.startswith("unknown", na=False)
+print(f"\nRows whose label starts with 'Unknown': {is_unknown.sum():,} ({is_unknown.mean()*100:.1f}% of all strikes)")
+
+top_species = df["SPECIES"].value_counts().head(12)
+display(top_species.rename("rows").to_frame())
+```
+
+**Interpretation.** Whitespace was a small problem; the large one is that about **four in ten strikes (143,709 rows) have a generic "Unknown ..." label**, and the single most common value in the entire column is a placeholder. The FAA also uses broader labels ("Unknown bird - small", "Unknown bird or bat", "Unknown terrestrial mammal"), so "unknown" is really a *family* of values. Any "top species" chart that ignores this would be dominated by "we don't know".
+
+I can't recover most of these (nobody kept a carcass of every strike), but I can at least make the distinction explicit. For the 60% of strikes that *are* identified, the groups below will make analysis possible.
+
+### 2.2 Can the species code (`SPECIES_ID`) help?
+
+The FAA also stores a species code. A well-designed key should map one-to-one with the label. Let me check that, because if the code is reliable I could use it to catch typos in the label.
+
+```{python}
+pair = df[["SPECIES", "SPECIES_ID"]].dropna().drop_duplicates()
+labels_per_id = pair.groupby("SPECIES_ID")["SPECIES"].nunique()
+ids_per_label = pair.groupby("SPECIES")["SPECIES_ID"].nunique()
+print("Distinct (label, code) pairs:            ", len(pair))
+print("Codes that point to more than one label: ", int((labels_per_id > 1).sum()))
+print("Labels that have more than one code:     ", int((ids_per_label > 1).sum()))
+
+long_codes = (df.loc[df["SPECIES_ID"].str.len() > 8, ["SPECIES", "SPECIES_ID"]]
+              .drop_duplicates().assign(code_length=lambda d: d["SPECIES_ID"].str.len())
+              .sort_values("SPECIES"))
+print(f"Rows with a code longer than 8 characters: {int((df['SPECIES_ID'].str.len() > 8).sum())}")
+display(long_codes.assign(SPECIES_ID=long_codes["SPECIES_ID"].str[:18] + "...").reset_index(drop=True))
+```
+
+**Interpretation.** Every label has exactly one code, and only one code is shared by two labels ("Squirrels" and "Tree squirrels"). The reason is visible if I print the odd codes: several mammal codes are absurdly long strings of nines or ones with dozens of digits (the squirrels have 33 digits, the coypu 81). Those are not real codes. They are the leftovers of a **spreadsheet float problem**: a long identifier was stored as a floating-point number somewhere along the way, which destroys the exact digits, and 112 rows are affected. I can't repair them (I don't know the true codes), but the *label* is intact, so I use the label as the source of truth and use the code only for its length, because the group-level labels (like "Gulls") have short codes and species-level birds have 5-character codes.
+
+### 2.3 Building a taxonomic hierarchy with ordered rules
+
+The labels are English common names, and there is no genus or family column. So I'll write a rule set: a list of (group name, regular expression) pairs, tried **in order**; the first match wins.
+
+Order is the whole trick. A naive rule like "contains *fox*" would send the **Fox sparrow** to carnivores; "contains *cattle*" would send the **Western cattle egret** to hoofed mammals; "contains *gopher*" would send the **Gopher snake** to rodents. I put the more specific groups (birds, snakes) before the generic mammal words and then test those exact cases.
+
+```{python}
+GROUP_RULES = [
+ ("Unknown / unspecified", r"^unknown"),
+ ("Bats", r"bats?\b|myotis|pipistrelle|flying fox|mastiff|bonneted|serotine|rousette"),
+ ("Reptiles & insects", r"snake|racer|turtle|tortoise|terrapin|alligator|iguana|caiman|cooter|slider|rattlesnake|moccasin|reptile|softshell|insect"),
+ ("Vultures", r"vulture|condor"),
+ ("Owls", r"\bowls?\b|screech-owl|pygmy-owl"),
+ ("Raptors", r"hawk|eagle|\bkites?\b|falcon|kestrel|merlin|osprey|harrier|caracara|goshawk|buzzard|raptors"),
+ ("Gulls & terns", r"gull|\bterns?\b|noddy|noddies|kittiwake|skimmer|jaeger"),
+ ("Waterfowl", r"duck|goose|geese|swan|teal|mallard|wigeon|scaup|merganser|bufflehead|canvasback|gadwall|pintail|shoveler|goldeneye|scoter|eider|brant|redhead"),
+ ("Shorebirds", r"plover|sandpiper|killdeer|curlew|snipe|woodcock|dowitcher|yellowlegs|turnstone|sanderling|dunlin|phalarope|godwit|willet|avocet|stilt|oystercatcher|lapwing|whimbrel|\bknot|stint|tattler|surfbird|thick-knee|shorebird"),
+ ("Wading & water birds", r"heron|egret|bittern|ibis|spoonbill|stork|\bcranes?\b|\brails?\b|coot|gallinule|moorhen|\bsora\b|limpkin|grebe|loon|cormorant|pelican|anhinga|booby|frigatebird|albatross|shearwater|petrel|tropicbird|gannet|murre|puffin|murrelet|guillemot|fulmar|crake"),
+ ("Doves & pigeons", r"dove|pigeon"),
+ ("Swifts, swallows & nightjars", r"swallow|\bswifts?\b|martin|nighthawk|nightjar|poorwill|whip-poor-will|pauraque|chuck-will"),
+ ("Corvids", r"\bcrows?\b|raven|\bjays?\b|magpie|\brook\b|nutcracker"),
+ ("Game birds", r"turkey|pheasant|quail|grouse|partridge|ptarmigan|chukar|bobwhite|francolin|prairie chicken|guineafowl|chicken"),
+ ("Songbirds & other perching birds", r"sparrow|lark|starling|robin|blackbird|grackle|warbler|parula|finch|thrush|bunting|vireo|flycatcher|wren|kinglet|waxwing|catbird|kingbird|pipit|junco|cowbird|oriole|tanager|grosbeak|bobolink|dickcissel|towhee|chickadee|nuthatch|mockingbird|thrasher|shrike|bluebird|phoebe|pewee|redstart|ovenbird|yellowthroat|\bchat\b|longspur|siskin|crossbill|redpoll|myna|munia|waxbill|silverbill|canary|bulbul|drongo|cardinal|titmouse|bushtit|creeper|gnatcatcher|veery|perching|meadowlark|kiskadee|elaenia|grassquit|seedeater|avadavat|mannikin|white-eye|waterthrush|solitaire|bluethroat|redwing|wrentit|euphonia|chaffinch|accentor|tyrant|mugimaki|whitethroat|sapsucker"),
+ ("Other birds (woodpeckers, parrots, etc.)", r"woodpecker|parrot|parakeet|lorikeet|amazon|budgerigar|cuckoo|kingfisher|roadrunner|hummingbird|bee-eater|flicker"),
+ ("Deer, elk & large hoofed mammals", r"deer|elk|wapiti|moose|pronghorn|caribou|cattle|horse|swine|sheep|peccary|bison"),
+ ("Canids, cats & other carnivores", r"coyote|\bfox|canids|dog|\bcat\b|skunk|raccoon|badger|otter|weasel|mink|\bbears?\b|bobcat|mongoose|coati|seal\b"),
+ ("Rabbits & rodents", r"rabbit|jackrabbit|cottontail|\bhares?\b|lagomorph|squirrel|woodchuck|prairie dog|marmot|armadillo|muskrat|porcupine|beaver|nutria|coypu|gopher|\brats?\b|opossum|mammal"),
+]
+COMPILED_RULES = [(g, re.compile(p)) for g, p in GROUP_RULES]
+
+
+def species_group(label) -> str:
+    """First matching rule wins, so the order of GROUP_RULES matters."""
+    if not isinstance(label, str):
+        return "Not recorded"
+    text = label.lower()
+    for group, rx in COMPILED_RULES:
+        if rx.search(text):
+            return group
+    return "Other / unmapped"
+
+
+# The tricky cases I worried about above: each must land where a human would put it.
+must_be = {
+    "Fox sparrow": "Songbirds & other perching birds",
+    "Western cattle egret": "Wading & water birds",
+    "Gopher snake": "Reptiles & insects",
+    "Eastern rat snake": "Reptiles & insects",
+    "Red fox": "Canids, cats & other carnivores",
+    "Gray catbird": "Songbirds & other perching birds",
+    "Barn swallow": "Swifts, swallows & nightjars",
+    "Eurasian coot": "Wading & water birds",
+    "Black-tailed jackrabbit": "Rabbits & rodents",
+    "Mourning dove": "Doves & pigeons",
+    "Snowy owl": "Owls",
+}
+for name, expected in must_be.items():
+    assert species_group(name) == expected, (name, species_group(name))
+print(f"All {len(must_be)} order-sensitive test cases land in the right group.")
+```
+
+### 2.4 Applying it, and checking what I missed
+
+I apply the function to the *distinct* labels (973 of them) rather than 362,937 rows, which is faster and also makes it easy to eyeball the mapping. The most important check is the leftover bucket: anything that fell through to "Other / unmapped" is a sign my rules are incomplete.
+
+```{python}
+label_map = {lab: species_group(lab) for lab in df["SPECIES"].dropna().unique()}
+df["species_clean"] = df["SPECIES"]                      # already trimmed; kept as its own column
+df["species_group"] = df["SPECIES"].map(label_map).fillna("Not recorded")
+
+group_counts = df["species_group"].value_counts()
+display(group_counts.rename("rows").to_frame().assign(**{"% of strikes": (group_counts / len(df) * 100).round(1)}))
+
+leftover = df.loc[df["species_group"] == "Other / unmapped", "SPECIES"].value_counts()
+print(f"\nLabels left unmapped: {len(leftover)}  ({int(leftover.sum())} rows)")
+display(leftover.head(10).rename("rows").to_frame())
+```
+
+**Interpretation.** The hierarchy covers **every one of the 973 labels**: the leftover bucket is empty, so I didn't need more rules (my first draft left about 146 rows unmapped, which I fixed by adding "parula" to the songbirds and "racer" to the reptiles). The `Unknown / unspecified` group is the largest at about 40%, and among identified strikes the heavy hitters are songbirds (18.7%), doves and pigeons (7.5%), swallows and swifts (6.7%) and raptors (6.5%). Bats are 2.1% of all strikes, which was a surprise to me.
+
+One more distinction is worth keeping. The FAA's **size** column (`SIZE`) is only filled in for 88% of rows, and it is the only information we have about the *unknown* birds. So I keep size next to the group: for an unidentified strike the size category (small, medium, large) is often the only handle I'll ever have.
+
+```{python}
+size_by_group = pd.crosstab(df["species_group"], df["SIZE"].fillna("(blank)"))
+size_by_group["total"] = size_by_group.sum(axis=1)
+display(size_by_group.sort_values("total", ascending=False).head(8))
+
+# Also: how specific is the identification? (code length: <=3 chars = group-level, 5 chars = species-level bird)
+code_len = df["SPECIES_ID"].str.len()
+df["id_resolution"] = np.select(
+    [df["species_group"].eq("Unknown / unspecified"), code_len.le(3).fillna(False).to_numpy(dtype=bool)],
+    ["unknown", "group-level (e.g. 'Gulls')"],
+    default="species-level")
+print(df["id_resolution"].value_counts().to_string())
+```
+
+### Step 2: what changed
+
+| New column | Meaning |
+|---|---|
+| `species_clean` | Trimmed common name |
+| `species_group` | One of 19 groups, built with ordered, tested regular expressions |
+| `id_resolution` | Unknown / group-level / species-level, so I know how precise an identification is |
+
+The corrupted `SPECIES_ID` values were **not repaired** (I can't know the true code), and I don't rely on them downstream.
+
+* * *
+## Step 3. Mining the free-text `REMARKS`
+
+`REMARKS` is where the people who filed the report wrote whatever they wanted. 93% of rows have something there, and it is a mess: half of it is in ALL CAPS, some of it is my-name-is-a-database-clerk boilerplate ("DATA ENTRY NOTE: ..."), and some is a pasted lab result from the Smithsonian. But it also holds information that is **not anywhere else** in the 102 columns, so it is the part of the project where cleaning can actually add information instead of just removing noise.
+
+I'm going to do three things with it:
+
+1. separate the clerk's notes from the witness's description,
+2. pull out the lab-confirmed species identification and check it against `SPECIES`,
+3. test whether remarks can safely resolve some of the blank `DAMAGE_LEVEL` values from Step 1.
+
+### 3.1 What does the text look like?
+
+```{python}
+rem = df["remarks_clean"]                      # whitespace-normalized in Step 1
+letters = rem.dropna().str.replace(r"[^A-Za-z]", "", regex=True)
+upper_share = letters.map(lambda s: s.isupper() if s else False).mean() * 100
+
+profile_rows = {
+    "Rows with remarks": rem.notna().sum(),
+    "Written entirely in CAPITALS (%)": round(upper_share, 1),
+    "Median length (characters)": int(rem.str.len().median()),
+    "Longest remark (characters)": int(rem.str.len().max()),
+}
+display(pd.Series(profile_rows, name="value").to_frame())
+
+# Frequent templated phrases that the database staff add (not what the pilot or airport wrote).
+phrases = {
+    "ASSUME 1 STRUCK":            r"assume 1 struck",
+    "DATA ENTRY / DATABASE NOTE": r"data ?base note|data entry note",
+    "ID by Smithsonian":          r"\bid(?:ent(?:ified)?)? by smithsonian|species identification:",
+    "NTSB case number":           r"\bntsb\b",
+    "Photo mentioned":            r"\bphotos?\b|\bpictures?\b",
+}
+low = rem.fillna("").str.lower()
+display(pd.Series({k: int(low.str.contains(v, regex=True).sum()) for k, v in phrases.items()},
+                  name="rows").to_frame())
+```
+
+**Interpretation.** More than half of the remarks are typed entirely in capital letters, which tells me it is a mix of two eras or two data-entry systems and that case must be normalized before I search the text. Several phrases are not narrative at all but **annotations by FAA staff**: about 14,900 rows say "ASSUME 1 STRUCK" (the clerk is telling us the number of birds was guessed) and about 8,000 contain a database or data-entry note. That matters because if I counted words like "damage" in a note such as "DATA ENTRY NOTE: NO DMG NOTED", I'd be counting the clerk and not the aircraft.
+
+I'll split the staff notes off into their own column so the narrative can be read cleanly.
+
+```{python}
+# A data-entry note is the parenthetical or trailing text that starts with a known marker.
+NOTE_RX = re.compile(r"\(?\s*(?:data ?base note|data entry note)\s*:.*?(?:\)|$)", flags=re.I)
+
+df["staff_note"] = rem.str.extract(f"({NOTE_RX.pattern})", flags=re.I, expand=False)
+df["remarks_narrative"] = rem.str.replace(NOTE_RX, "", regex=True).str.replace(r"\s+", " ", regex=True).str.strip().replace("", np.nan)
+df.loc[rem.isna(), "remarks_narrative"] = np.nan
+
+print("Rows with a separated staff note:", f"{df['staff_note'].notna().sum():,}")
+example = df.loc[df["staff_note"].notna(), ["remarks_clean", "staff_note", "remarks_narrative"]].head(3)
+for _, r in example.iterrows():
+    print("\nORIGINAL :", r["remarks_clean"][:160])
+    print("NOTE     :", r["staff_note"][:100])
+    print("NARRATIVE:", str(r["remarks_narrative"] if pd.notna(r["remarks_narrative"]) else "")[:100])
+```
+
+### 3.2 Lab-confirmed species identifications
+
+Many records include a line like `Species Identification: Mourning dove (Zenaida macroura)` copied from the Smithsonian Feather Identification Lab. That is the most reliable identification in the whole file, since a lab with feathers or DNA produced it, and the `SPECIES` column should agree with it. If it doesn't, I'd like to know where.
+
+Names rarely match character-for-character ("Barn Swallow" vs "Barn swallow", "Killdeer." vs "killdeer"), so I compare on a **normalized key** (lowercase, letters only) instead of the raw strings.
+
+```{python}
+ID_RX = r"(?i)species identification:\s*([^()\n]+?)\s*\("
+df["lab_species"] = rem.str.extract(ID_RX, expand=False).str.strip()
+
+def norm_key(s: pd.Series) -> pd.Series:
+    return s.str.lower().str.replace(r"[^a-z]", "", regex=True)
+
+has_lab = df["lab_species"].notna()
+agree = norm_key(df.loc[has_lab, "lab_species"]) == norm_key(df.loc[has_lab, "SPECIES"])
+
+print(f"Rows with a parsed lab identification: {has_lab.sum():,}")
+print(f"Agree with SPECIES after normalizing:  {agree.mean()*100:.1f}%")
+
+disagree = (df.loc[has_lab][~agree.values]
+            .assign(pair=lambda d: d["SPECIES"] + "  <-  lab says  ->  " + d["lab_species"])
+            ["pair"].value_counts().head(8))
+display(disagree.rename("rows").to_frame())
+```
+
+**Interpretation.** About 94% of the lab identifications agree with `SPECIES` once capitalization and punctuation are ignored. The leftover disagreements are of three kinds: **formatting** differences my key didn't catch ("Perching birds (y)" vs "Perching birds", the largest single pair), an **unknown label in `SPECIES`** while the lab says "Insect", and **renamed species** ("American barn owl" vs "Barn owl", "Western cattle egret" vs "Cattle egret"; taxonomists change common names over the years). The second kind is not an error in the data; it is a vocabulary difference, and it's a good example of why I can't just assume two columns saying the "same" thing will match.
+
+The practical question is whether this gives me a way to recover species for the 143k unknown strikes. Let me test it directly.
+
+```{python}
+unk = df["species_group"].eq("Unknown / unspecified")
+recoverable = df.loc[unk & has_lab, "lab_species"].value_counts()
+print(f"Unknown-species rows that have a lab identification: {int(recoverable.sum()):,} of {int(unk.sum()):,}")
+display(recoverable.head(6).rename("rows").to_frame())
+```
+
+**Interpretation.** Very few: only 326 of the 143,709 unknown rows have a lab identification at all. And among those, the "identification" is mostly **"Insect"** or **"No wildlife remains detected"**, i.e. the lab saying *there was no bird*. So this is not a way to rescue the unknown species (only about 18 of the 326 rows name a real animal), but it is useful for a different reason: it tells me which unknown rows are probably **not bird strikes at all** (a lab found nothing, or found a bug). I keep that as a flag instead of recoding the species.
+
+```{python}
+NOT_WILDLIFE = r"^(?:insect|no wildlife remains.*|no remains.*|no feathers.*)$"
+df["lab_says_no_wildlife"] = df["lab_species"].str.lower().str.match(NOT_WILDLIFE).fillna(False)
+print("Rows flagged lab_says_no_wildlife:", int(df["lab_says_no_wildlife"].sum()))
+```
+
+### 3.3 Can remarks safely fill the blank damage levels?
+
+In Step 1 I showed that a blank `DAMAGE_LEVEL` means "unknown". But 3.4% of those blank rows have remarks that literally say "no damage", which is a direct answer to the question the blank leaves open. The idea is tempting, but I should only use it if it is **accurate**, so I test it where I *know* the answer: on rows with a recorded level, how often does "no damage" in the remarks coincide with `N`?
+
+I use a deliberately tight pattern: it must say no damage and must *not* contain words that suggest the opposite.
+
+```{python}
+NO_DMG = re.compile(r"\bno (?:aircraft |a/c )?(?:damage|dmg)(?: noted| found| reported| observed)?\b")
+CONTRA = re.compile(r"\b(?:but|however|except|although|unknown if|unkn if)\b|\bdamage(?:d)?\b(?!.*\bno\b)", re.I)
+
+txt = df["remarks_narrative"].fillna("").str.lower()
+rule_fires = txt.str.contains(NO_DMG) & ~txt.str.contains(r"\b(?:but|however|except|although)\b")
+
+labelled = df["DAMAGE_LEVEL"].notna()
+tp = int((rule_fires & df["DAMAGE_LEVEL"].eq("N")).sum())
+fires_labelled = int((rule_fires & labelled).sum())
+recall_base = int(df["DAMAGE_LEVEL"].eq("N").sum())
+
+print(f"Where the level is known and the rule fires: {fires_labelled:,}")
+print(f"   of which the level really is N:           {tp:,}  -> precision {tp / fires_labelled * 100:.2f}%")
+print(f"Share of all 'N' rows the rule catches (recall): {tp / recall_base * 100:.1f}%")
+print("Where the rule fires but the level says damaged:",
+      int((rule_fires & df["DAMAGE_LEVEL"].isin(DAMAGED_LEVELS)).sum()))
+```
+
+**Interpretation.** The rule is **very precise** (about 99.3% of the rows where it fires, and where the answer is known, are truly `N`) but has modest recall (it only catches about 41% of the `N` rows, because most reports simply don't mention damage at all). High precision is exactly what I need for a gap-filling rule; low recall just means it will fill only some gaps, which is fine. I tried the opposite rule (remarks containing "damage" imply damaged), and it was only about 80% precise because of phrases like "check for damage", so I **do not use it**.
+
+I apply the rule only to blank rows, record that the value was *inferred*, and never overwrite a recorded value. The original column is untouched.
+
+```{python}
+blank_damage = df["DAMAGE_LEVEL"].isna()
+infer_none = blank_damage & rule_fires
+
+df["damage_level_filled"] = df["DAMAGE_LEVEL"]
+df.loc[infer_none, "damage_level_filled"] = "N"
+df["damage_level_source"] = np.select(
+    [df["DAMAGE_LEVEL"].notna(), infer_none],
+    ["recorded", "inferred from remarks ('no damage')"],
+    default="still unknown")
+
+df["damaged_filled"] = pd.Series(pd.NA, index=df.index, dtype="boolean")
+df.loc[df["damage_level_filled"].eq("N"), "damaged_filled"] = False
+df.loc[df["damage_level_filled"].isin(DAMAGED_LEVELS), "damaged_filled"] = True
+
+display(df["damage_level_source"].value_counts().rename("rows").to_frame())
+print(f"Unknown damage: {df['DAMAGE_LEVEL'].isna().mean()*100:.1f}% -> {df['damage_level_filled'].isna().mean()*100:.1f}%")
+```
+
+So about 4,000 blank damage levels were resolved, taking the unknown share from 35.3% to 34.2%. (The rule also fires on 625 rows that *are* recorded as damaged, so it is not perfect, which is one more reason I only apply it to blank rows and label the result as inferred.) It isn't dramatic, but each of those is justified by the report's own words and I can always filter on `damage_level_source` to repeat any analysis with *recorded values only*.
+
+### 3.4 Do the body parts in the remarks match the checkboxes?
+
+The FAA has checkbox-style columns for which part of the aircraft was **struck** (`STR_RAD` for the radome, `STR_WINDSHLD`, `STR_ENG1`, ...) and which was **damaged** (`DAM_...`). The remarks often mention the same parts in words. I'd like to know whether the text agrees with the flags, partly as a consistency check and partly to see whether I could trust text to fill in a missing flag.
+
+```{python}
+parts = {
+    "Radome":      (r"radome|\bnose cone\b",                "STR_RAD",      "DAM_RAD"),
+    "Windshield":  (r"windshield|windscreen",                "STR_WINDSHLD", "DAM_WINDSHLD"),
+    "Wing/rotor":  (r"\bwing\b|\bwings\b|rotor",             "STR_WING_ROT", "DAM_WING_ROT"),
+    "Fuselage":    (r"fuselage",                             "STR_FUSE",     "DAM_FUSE"),
+    "Landing gear":(r"landing gear|\bgear\b|\bmlg\b|\bnlg\b","STR_LG",       "DAM_LG"),
+    "Engine":      (r"\beng(?:ine)?s?\b|ingest",             "STR_ENG1",     "DAM_ENG1"),
+}
+rows = []
+for name, (rx, strike_col, dam_col) in parts.items():
+    mention = txt.str.contains(rx, regex=True)
+    struck = df[strike_col].fillna(0).gt(0)
+    damaged = df[dam_col].fillna(0).gt(0)
+    rows.append({"Part": name, "rows mentioning it": int(mention.sum()),
+                 "% of mentions where STR flag set": round(struck[mention].mean() * 100, 1),
+                 "% of mentions where DAM flag set": round(damaged[mention].mean() * 100, 1),
+                 "% of non-mentions where STR flag set": round(struck[~mention].mean() * 100, 1)})
+display(pd.DataFrame(rows).set_index("Part"))
+```
+
+**Interpretation.** This is a useful negative result. Mentioning a part in the text goes with the *struck* flag for that part: for the radome, windshield, wings, fuselage and landing gear, the flag is set in roughly 76-84% of the rows that mention it, versus only 2-9% of rows that don't. So the text and the checkboxes tell the same story about *where the bird hit*. (Engines are weaker, 22%, partly because the word "engine" shows up in phrases like "no engine ingestion" and I only compared the first engine's flag.) But a mention is a **poor predictor of damage**: the damage flag is set in only 5-19% of the rows that mention a part, because people write "hit the windshield, no damage" far more often than "damaged the windshield". If I had built a "damaged component" feature from keywords alone, it would be wrong most of the time. So I **don't** derive damage flags from the text; I only keep the keyword indicators as `mentions_*` columns for exploratory use.
+
+```{python}
+for name, (rx, _, _) in parts.items():
+    col = "mentions_" + name.lower().replace("/", "_").replace(" ", "_")
+    df[col] = txt.str.contains(rx, regex=True)
+print([c for c in df.columns if c.startswith("mentions_")])
+```
+
+### Step 3: what changed
+
+| New column | Meaning |
+|---|---|
+| `remarks_narrative`, `staff_note` | Remarks with FAA staff annotations separated out |
+| `lab_species`, `lab_says_no_wildlife` | Smithsonian identification parsed from the text, and a "no bird found" flag |
+| `damage_level_filled`, `damage_level_source`, `damaged_filled` | Damage with high-precision gap-filling, plus provenance |
+| `mentions_*` | Keyword indicators for aircraft parts (exploratory only) |
+
+* * *
+## Step 4. Dates, times, places, operators and duplicates
+
+This step is a bundle of smaller cleaning jobs on the columns that describe *when*, *where* and *who*. They don't each deserve their own section, but together they decide whether I can do any map, seasonality or airline-level analysis. I treat it as one step: **making identifiers and locations trustworthy**.
+
+### 4.1 Dates and times
+
+I expect dates to be the cleanest part of the file (they are mandatory), but I verify that rather than assume it. I parse the text date and check it against the separate `INCIDENT_YEAR` and `INCIDENT_MONTH` columns, and look for dates in the future.
+
+```{python}
+df["incident_date"] = pd.to_datetime(df["INCIDENT_DATE"], errors="coerce")
+print("Dates that failed to parse:           ", int(df["incident_date"].isna().sum()))
+print("Year disagrees with INCIDENT_YEAR:    ", int((df["incident_date"].dt.year != df["INCIDENT_YEAR"]).sum()))
+print("Month disagrees with INCIDENT_MONTH:  ", int((df["incident_date"].dt.month != df["INCIDENT_MONTH"]).sum()))
+print("Latest date in file:                  ", df["incident_date"].max().date())
+print("Dates in the future (after today):    ", int((df["incident_date"] > pd.Timestamp.today()).sum()))
+
+yearly = df.groupby("INCIDENT_YEAR").size()
+fig, ax = plt.subplots(figsize=(6.8, 2.9))
+ax.bar(yearly.index, yearly.values, color=[ORANGE if y in (2020, 2026) else TEAL for y in yearly.index])
+ax.set_title("Reported strikes per year (orange: 2020 COVID dip, 2026 partial year)")
+ax.set_ylabel("strikes")
+plt.tight_layout()
+plt.show()
+```
+
+**Interpretation.** The dates are clean: everything parses, year and month agree, and nothing is in the future. The one thing to be careful about is **2026**: the file ends in early December 2026, so it is a partial year, and any "2026 vs earlier years" comparison on raw counts would be misleading. The 2020 dip is real (air traffic collapsed during COVID), so I mark it instead of treating it as an error.
+
+Time of day is messier. `TIME` is a clock time like "19:05" and `TIME_OF_DAY` is a category (Day, Night, Dawn, Dusk). They describe the same thing, so they should not contradict each other.
+
+```{python}
+clock = pd.to_datetime(df["TIME"], format="%H:%M", errors="coerce")
+df["hour"] = clock.dt.hour.astype("Int64")
+print("TIME values that are present but not a valid HH:MM:", int((df["TIME"].notna() & clock.isna()).sum()))
+
+tod = df["TIME_OF_DAY"]
+conflicts = pd.Series({
+    "Labelled Night but clock says 09:00-15:59": int(((tod == "Night") & df["hour"].between(9, 15)).sum()),
+    "Labelled Day but clock says 00:00-03:59":   int(((tod == "Day") & df["hour"].between(0, 3)).sum()),
+    "Labelled Day but clock says 22:00-23:59":   int(((tod == "Day") & df["hour"].between(22, 23)).sum()),
+}, name="rows")
+display(conflicts.to_frame())
+
+df["time_conflict"] = (((tod == "Night") & df["hour"].between(9, 15)) |
+                       ((tod == "Day") & (df["hour"].between(0, 3) | df["hour"].between(22, 23)))).fillna(False)
+
+# Where both exist and agree, how does hour map to category? Quick sanity view.
+display(pd.crosstab(df["hour"], tod).loc[[0, 3, 6, 9, 12, 15, 18, 21]])
+```
+
+**Interpretation.** About two thousand rows (1,192 + 660 + 145) have a category that cannot be right for the clock time. Two explanations are plausible: the clock was entered in UTC rather than local time, or one of the two fields was typed wrongly. I can't tell which, so I keep both fields and flag the rows (`time_conflict`) so that a later analysis of day versus night can exclude them. The crosstab shows the expected pattern otherwise: night around midnight and 21:00, day around noon, dawn peaking at 06:00 and dusk at 18:00 (the categories overlap at those hours because sunrise and sunset move through the year).
+
+I also notice that `TIME` is missing for 43% of the strikes (it was 33% before housekeeping, because many cells were blank-looking spaces rather than real missing values).
+
+### 4.2 Airports: placeholders, malformed codes and a second airport hiding in free text
+
+The airport code is the key for all geography, so I check it carefully.
+
+```{python}
+ap = df["AIRPORT_ID"].astype("string").str.strip().str.upper()
+print("Distinct airport codes as stored:", ap.nunique())
+print("Code length distribution:")
+print(ap.str.len().value_counts(dropna=False).sort_index().to_string())
+
+VALID_ID = r"^[A-Z0-9]{3,4}$"      # FAA codes are 3-4 letters/digits; local fields can start with a digit (e.g. 1G0)
+malformed = ap[ap.notna() & ~ap.str.match(VALID_ID, na=False)].value_counts()
+print("\nCodes that don't look like an airport code:")
+display(malformed.rename("rows").to_frame().head(8))
+
+placeholder = ap.eq("ZZZZ")
+print(f"\nPlaceholder 'ZZZZ': {placeholder.sum():,} rows ({placeholder.mean()*100:.1f}%)")
+display(df.loc[placeholder, ["AIRPORT", "STATE", "LATITUDE", "LONGITUDE"]].agg(
+        lambda s: s.isna().mean() * 100).round(1).rename("% missing among ZZZZ rows").to_frame())
+```
+
+**Interpretation.**
+
+* `ZZZZ` is a **placeholder**: 13.6% of all strikes carry it, its name column says "UNKNOWN", and the state and coordinates are blank. Leaving it in would make "ZZZZ" the country's busiest airport.
+* A few codes are **malformed**: `KDEN*` (92 rows; the asterisk appears to mark the old Denver airport) and `600000` (2 rows). Real local airport IDs such as `1G0` or `45LA` start with a digit, and an early version of my check wrongly flagged those, which is why I now test for 3-4 letters or digits.
+
+Before I turn ZZZZ into a missing value I want to know whether those rows are simply random missing data or something systematic. I compare them to the rest.
+
+```{python}
+cmp = pd.DataFrame({
+    "ZZZZ rows": [
+        df.loc[placeholder, "DAMAGE_LEVEL"].eq("N").mean() * 100,
+        df.loc[placeholder, "remarks_clean"].fillna("").str.contains(r"(?i)\bfound\b").mean() * 100,
+        df.loc[placeholder, "HEIGHT"].notna().mean() * 100,
+    ],
+    "all other rows": [
+        df.loc[~placeholder, "DAMAGE_LEVEL"].eq("N").mean() * 100,
+        df.loc[~placeholder, "remarks_clean"].fillna("").str.contains(r"(?i)\bfound\b").mean() * 100,
+        df.loc[~placeholder, "HEIGHT"].notna().mean() * 100,
+    ]}, index=["% damage level = N", "% remarks mention 'found'", "% with a recorded height"]).round(1)
+display(cmp)
+```
+
+**Interpretation.** The ZZZZ rows are different in a systematic way: about 85% are harmless strikes (54% elsewhere), 70% mention that something was *found* (33% elsewhere), and only 12% record a flight height (55% elsewhere). Many of these are wildlife remains *found* on a runway after landing. In other words, ZZZZ is not just a missing airport. It is a different **kind of report**, typically a carcass found by airport staff without knowing which flight caused it. So I convert ZZZZ to a proper missing value, but I also keep a flag, `airport_unknown`, so the group can be separated or excluded and not silently lumped with the rest.
+
+The `LOCATION` column hides a second piece of information. For many of these rows it says things like "FOUND KLGA" or "FOUND AT KCLT". That is the airport where the *evidence was found*, which isn't necessarily where the strike happened (the bird could have hit the plane en route). I'll extract it into **its own column** (`found_airport_id`) and **not** overwrite the strike airport, because mixing the two would silently create wrong geography. I accept only codes that are real airport IDs elsewhere in the file.
+
+```{python}
+airport_id_clean = ap.where(~placeholder)
+was_malformed = airport_id_clean.notna() & ~airport_id_clean.str.match(VALID_ID, na=False)
+airport_id_clean = airport_id_clean.str.replace("*", "", regex=False)                   # KDEN* -> KDEN
+airport_id_clean = airport_id_clean.where(airport_id_clean.str.match(VALID_ID, na=False))  # 600000 -> missing
+df["airport_id_clean"] = airport_id_clean
+df["airport_unknown"] = placeholder | df["airport_id_clean"].isna()
+df["airport_id_fixed"] = was_malformed
+
+known_ids = set(df["airport_id_clean"].dropna().unique())
+loc = df["LOCATION"].fillna("").str.upper()
+candidate = loc.str.extract(r"\bFOUND\b[^A-Z0-9]*(?:AT |ON |NEAR )?\b([A-Z]{3,4})\b", expand=False)
+df["found_airport_id"] = candidate.where(candidate.isin(known_ids))
+
+print(f"Strike airport known:  {df['airport_id_clean'].notna().sum():,}   unknown: {df['airport_unknown'].sum():,}")
+print(f"Malformed codes repaired or cleared: {int(df['airport_id_fixed'].sum())}")
+print(f"'Found at' airport extracted: {df['found_airport_id'].notna().sum():,}")
+print(f"   of which the strike airport is unknown: {(df['found_airport_id'].notna() & df['airport_unknown']).sum():,}")
+```
+
+### 4.3 Coordinates
+
+Latitude and longitude are mostly numeric, but a few cells are text, and the text is not in a standard format. Rather than guess, I print them.
+
+```{python}
+lat_num = pd.to_numeric(df["LATITUDE"], errors="coerce")
+lon_num = pd.to_numeric(df["LONGITUDE"], errors="coerce")
+bad_lat = df.loc[df["LATITUDE"].notna() & lat_num.isna(), ["AIRPORT_ID", "LATITUDE", "LONGITUDE"]]
+print(f"Latitude cells that are text and not numeric: {len(bad_lat)}")
+display(bad_lat.drop_duplicates("LATITUDE").head(8))
+```
+
+**Interpretation.** A handful of rows hold coordinates as text. They come in three flavours: degrees-minutes-seconds with a stray `?` where the degree or arc symbol should be (a character-encoding casualty, e.g. `49°09'05?N`), a pasted "latitude,longitude" pair that has been cut off, and a half-finished DMS string. Only 23 cells are involved, so this is a tiny problem in volume, but it matters because **a single text cell makes the whole column an `object` column** and silently breaks numeric operations such as maps and distances.
+
+My plan, in order of trust:
+
+1. If the text contains a complete degrees-minutes-seconds value, convert it to decimal degrees. In a pasted "latitude,longitude" pair, the latitude (before the comma) is complete, so I keep it, but the longitude half has been chopped off (for example `-15` instead of `-150.94`), so I **don't** trust it.
+2. Otherwise, if the airport has other numeric rows, use that airport's usual coordinates (an airport doesn't move).
+3. Otherwise leave it missing.
+
+I record which route was used for every value.
+
+```{python}
+DMS_LAT = re.compile(r"^\s*(\d{1,2})\D+(\d{1,2})\D+(\d{1,2}(?:\.\d+)?)\D*([NS])", re.I)
+DMS_LON = re.compile(r"^\s*(\d{1,3})\D+(\d{1,2})\D+(\d{1,2}(?:\.\d+)?)\D*([EW])", re.I)
+PAIR_LAT = re.compile(r"^\s*(-?\d{1,2}\.\d+)\s*,")     # '70.3442778,-15': the latitude before the comma is complete
+
+def parse_text_coordinate(value, axis: str):
+    """Recover what can be trusted from a text coordinate; NaN when nothing safe can be recovered.
+    DMS such as 49°09'05?N becomes decimal degrees. In a pasted 'lat,lon' pair only the latitude is
+    reliable, because the longitude half has been cut off."""
+    if not isinstance(value, str):
+        return np.nan
+    m = (DMS_LAT if axis == "lat" else DMS_LON).match(value)
+    if m:
+        deg, minutes, seconds, hemi = int(m[1]), int(m[2]), float(m[3]), m[4].upper()
+        dec = deg + minutes / 60 + seconds / 3600
+        return -dec if hemi in "SW" else dec
+    if axis == "lat":
+        m = PAIR_LAT.match(value)
+        if m:
+            return float(m[1])
+    return np.nan
+
+def clean_coordinate(raw: pd.Series, numeric: pd.Series, airport: pd.Series, axis: str, lo: float, hi: float):
+    parsed = raw.map(lambda v: parse_text_coordinate(v, axis))
+    value = numeric.copy()
+    source = pd.Series("missing", index=raw.index, dtype="object")
+    source[numeric.notna()] = "reported"
+    from_text = value.isna() & parsed.notna()
+    value[from_text] = parsed[from_text]
+    source[from_text] = "parsed from text"
+    # Fallback: the airport's usual numeric value (airports don't move). It only helps when the
+    # same airport has other, numeric rows.
+    airport_mode = numeric.groupby(airport).agg(lambda s: s.mode().iloc[0] if s.notna().any() else np.nan)
+    fallback = airport.map(airport_mode).astype("float64")
+    use_fallback = value.isna() & raw.notna() & fallback.notna()      # only for cells that were present but unusable
+    value[use_fallback] = fallback[use_fallback]
+    source[use_fallback] = "airport's usual value"
+    outside = value.notna() & ~value.between(lo, hi)
+    value[outside] = np.nan
+    source[outside] = "out of range -> missing"
+    return value, source
+
+df["lat_clean"], df["lat_source"] = clean_coordinate(df["LATITUDE"], lat_num, df["airport_id_clean"], "lat", -90, 90)
+df["lon_clean"], df["lon_source"] = clean_coordinate(df["LONGITUDE"], lon_num, df["airport_id_clean"], "lon", -180, 180)
+
+print("Latitude route:");  print(df["lat_source"].value_counts().to_string())
+print("\nLongitude route:"); print(df["lon_source"].value_counts().to_string())
+print("\nCells that were text and are still missing after cleaning:",
+      int((df["LATITUDE"].notna() & lat_num.isna() & df["lat_clean"].isna()).sum()), "latitude,",
+      int((df["LONGITUDE"].notna() & lon_num.isna() & df["lon_clean"].isna()).sum()), "longitude")
+
+assert df["lat_clean"].dropna().between(-90, 90).all() and df["lon_clean"].dropna().between(-180, 180).all()
+print("\nAll cleaned coordinates are inside valid ranges. dtype:", df["lat_clean"].dtype, df["lon_clean"].dtype)
+```
+
+All 19 text latitudes could be recovered (from complete degrees-minutes-seconds values, or from the complete latitude half of a pasted pair), but only 2 of the 4 text longitudes. The other 2 longitudes were the cut-off half of a pair or a half-finished string, and I left them missing rather than invent digits. The "airport's usual value" fallback never fired here, because the airports with bad cells had *no* numeric rows to learn from, which is a good reminder that a clever fallback is only worth keeping if I check that it works.
+
+A quick map is the best test of whether the coordinates make sense. If cleaning had flipped a sign or mis-parsed a longitude, points would land in the ocean. Here is every airport (one dot per airport, sized by the number of strikes) on plain longitude/latitude axes.
+
+```{python}
+pts = (df.dropna(subset=["lat_clean", "lon_clean"])
+         .groupby("airport_id_clean").agg(lat=("lat_clean", "first"), lon=("lon_clean", "first"), n=("INDEX_NR", "size")))
+fig, ax = plt.subplots(figsize=(7.2, 3.6))
+ax.scatter(pts["lon"], pts["lat"], s=np.clip(pts["n"] / 40, 2, 120), color=TEAL, alpha=0.45, linewidths=0)
+ax.set_xlim(-170, -50); ax.set_ylim(15, 72)
+ax.set_xlabel("longitude"); ax.set_ylabel("latitude")
+ax.set_title(f"{len(pts):,} airports with usable coordinates (dot size = number of strikes)")
+plt.tight_layout()
+plt.show()
+```
+
+The shape of North America emerges (with Alaska and Hawaii in the corners), so the longitudes and latitudes are on the right side of the equator and the prime meridian. A few airports outside the window (foreign airports are part of this database) are cut from the picture on purpose.
+
+### 4.4 Operators: one airline, several spellings
+
+`OPERATOR` is the airline or operator. Counting strikes per airline is an obvious question, so I want the names to be reliable. First, the easy normalization (case, spaces), then I look for variants that are the same company.
+
+```{python}
+op = df["OPERATOR"].astype("string").str.strip().str.replace(r"\s+", " ", regex=True).str.upper()
+print("Distinct operator names as stored:      ", df["OPERATOR"].nunique())
+print("Distinct after trimming and upper-casing:", op.nunique())
+
+# Do names and operator codes (OPID) line up one-to-one?
+codes_per_name = df.dropna(subset=["OPID", "OPERATOR"]).groupby("OPERATOR")["OPID"].nunique()
+print("\nOperator names that appear with more than one OPID code:", int((codes_per_name > 1).sum()))
+print("Operator codes that appear with more than one name:      ",
+      int((df.dropna(subset=["OPID", "OPERATOR"]).groupby("OPID")["OPERATOR"].nunique() > 1).sum()))
+display(df.loc[df["OPERATOR"].isin(codes_per_name[codes_per_name > 1].index), ["OPERATOR", "OPID"]]
+          .value_counts().rename("rows").reset_index().head(6))
+```
+
+My first instinct was to use **fuzzy string matching** to merge similar names automatically. Before using it, I tested how it behaves on this data, because a wrong merge here would be worse than leaving two spellings apart.
+
+```{python}
+from rapidfuzz import process, fuzz
+
+counts = op.value_counts()
+names = counts[counts >= 20].index.tolist()          # only operators with real volume
+scores = process.cdist(names, names, scorer=fuzz.ratio)
+pairs = []
+for i in range(len(names)):
+    for j in range(i + 1, len(names)):
+        if scores[i, j] >= 80:
+            pairs.append((names[i], names[j], int(scores[i, j]), int(counts[names[i]]), int(counts[names[j]])))
+pairs = pd.DataFrame(pairs, columns=["name A", "name B", "similarity", "rows A", "rows B"]).sort_values("similarity", ascending=False)
+print(f"Pairs of well-used operator names that look at least 80% similar: {len(pairs)}")
+display(pairs.head(12))
+```
+
+**Interpretation.** Only the top pair ("1US AIRWAYS" vs "US AIRWAYS") is a true match. Almost everything else in the list is a **different company with a similar name**: Southwest vs Southeast, UPS vs PSA, Mesa vs Mesaba, Southwest vs Northwest, Compass vs Copa. Merging those would corrupt the airline analysis. (American vs American Eagle is a judgment call, since they are separate operating carriers.) The OPID check above points the same way: a few names (NetJets, Volaris) have several operator codes, which are separate legal entities of one brand, and I deliberately don't merge those either. That settles it: I will not auto-merge. Instead, I use a small **curated alias table** that I built by reading the cases above and the OPID codes, where a name is merged only if there's evidence that it is the same operator.
+
+```{python}
+ALIASES = {
+    "1US AIRWAYS": "US AIRWAYS",          # same carrier, a stray leading '1' (3,963 rows)
+    "DELTA AIRLINES": "DELTA AIR LINES",  # the single-row spelling variant
+}
+df["operator_clean"] = op.replace(ALIASES)
+
+print("Operators after cleaning:", df["operator_clean"].nunique())
+print("Rows re-labelled by the alias table:", int((op != df["operator_clean"]).sum()))
+
+# Operator type from the OPID code (documented placeholders: BUS = business, PVT = private, GOV = government, UNK = unknown)
+df["operator_type"] = df["OPID"].map({"BUS": "business", "PVT": "private", "GOV": "government", "UNK": "unknown"}).fillna("airline / commercial")
+df["operator_unknown"] = df["operator_clean"].eq("UNKNOWN")
+print(df["operator_type"].value_counts().to_string())
+```
+
+The alias table is deliberately small and explicit, and every change is visible and reversible (the raw column is untouched). The `operator_unknown` flag (about 28% of strikes) matters as much as the cleanup: a lot of the strikes have no airline attached, and an "airline league table" must say that.
+
+### 4.5 Duplicates
+
+Duplicate records would inflate every count. The FAA gives each record a unique number (`INDEX_NR`), so the first check is whether *that* is unique. Then I try a broader "same event" key.
+
+```{python}
+dup_ids = df["INDEX_NR"].duplicated(keep=False)
+print("Rows sharing an INDEX_NR with another row:", int(dup_ids.sum()), "(", df.loc[dup_ids, "INDEX_NR"].nunique(), "distinct ids )")
+display(df.loc[dup_ids, ["INDEX_NR", "INCIDENT_DATE", "AIRPORT_ID", "SPECIES", "NUM_STRUCK"]].sort_values("INDEX_NR").head(6))
+```
+
+The repeated `INDEX_NR` rows are **the same incident with two different species** (for instance "Squirrels" and "Tree squirrels", or a gull and a starling hit by the same aircraft). They are legitimate multi-species records, so I keep them.
+
+Next, a broader event key: same date, time, airport, operator, aircraft, species, registration, flight and remarks. If *everything* matches, the two rows are probably the same report entered twice.
+
+```{python}
+KEY = ["INCIDENT_DATE", "TIME", "AIRPORT_ID", "OPERATOR", "AIRCRAFT", "SPECIES", "REG", "FLT", "remarks_clean"]
+possible_dup = df.duplicated(subset=KEY, keep="first") & ~df["INDEX_NR"].duplicated(keep=False)
+df["possible_duplicate"] = possible_dup
+
+print("Rows matching an earlier row on the full key:", int(possible_dup.sum()))
+dd = df.loc[possible_dup]
+display(pd.DataFrame({
+    "year": dd["INCIDENT_YEAR"].value_counts().head(4).index,
+    "rows": dd["INCIDENT_YEAR"].value_counts().head(4).values}))
+print("\nMost common remarks among them:")
+display(dd["remarks_clean"].fillna("(blank)").str[:70].value_counts().head(5).rename("rows").to_frame())
+print("Share with registration AND flight number both missing:",
+      f"{(dd['REG'].isna() & dd['FLT'].isna()).mean()*100:.0f}%")
+```
+
+**Interpretation.** I found 340 rows that match an earlier row on the full key. They are spread over many years (31 each in 2016 and 2017, 28 each in 1990 and 2025) and the remarks are either blank or a generic carcass note such as "Unreported strike, carcass recovered". Almost all (99%) have *no* registration or flight number, so the key has nothing to tell separate birds apart: several carcasses found on one day at one airport look identical but are separate strikes. These are **separate events that look identical**, not duplicate entries, and dropping them would erase real strikes. So I only **flag** them (`possible_duplicate`) and leave the decision to the analysis.
+
+### Step 4: what changed
+
+| New column | Meaning |
+|---|---|
+| `incident_date`, `hour`, `time_conflict` | Parsed date, clock hour, and a flag when day/night contradicts the clock |
+| `airport_id_clean`, `airport_unknown`, `airport_id_fixed` | Airport with ZZZZ and malformed codes handled, plus flags |
+| `found_airport_id` | Where evidence was found (kept separate from the strike airport) |
+| `lat_clean`, `lon_clean`, `*_source` | Numeric coordinates with provenance |
+| `operator_clean`, `operator_type`, `operator_unknown` | Normalized operator names plus type |
+| `possible_duplicate` | Flag only, no rows dropped |
+
+* * *
+## Step 5. Numeric sanity, column pruning, types, and the final table
+
+The last step is about making the cleaned table something I'd be comfortable handing to somebody else: plausible numbers, no personal data, sensible data types, and a saved file.
+
+### 5.1 Height and speed: errors, or just how people report?
+
+`HEIGHT` is the aircraft's height above ground in feet and `SPEED` its speed in knots at the moment of the strike, both estimated by the pilot or crew. I start by looking at the shape of the data.
+
+```{python}
+for col, unit in [("HEIGHT", "feet"), ("SPEED", "knots")]:
+    s = df[col]
+    print(f"{col} ({unit}): present {s.notna().mean()*100:.0f}%  median {s.median():,.0f}  "
+          f"99th pct {s.quantile(.99):,.0f}  max {s.max():,.0f}")
+
+print("\nHEIGHT == 0:", f"{(df['HEIGHT'] == 0).sum():,}", f"({(df['HEIGHT'] == 0).sum() / df['HEIGHT'].notna().sum() * 100:.0f}% of recorded heights)")
+print("HEIGHT > 20,000 ft:", int((df["HEIGHT"] > 20000).sum()), "  > 30,000 ft:", int((df["HEIGHT"] > 30000).sum()))
+print("SPEED > 400 kt:", int((df["SPEED"] > 400).sum()), "  > 600 kt:", int((df["SPEED"] > 600).sum()))
+
+phase_height = (df.dropna(subset=["HEIGHT", "PHASE_OF_FLIGHT"])
+                .groupby("PHASE_OF_FLIGHT")["HEIGHT"]
+                .agg(n="size", median="median", share_zero=lambda s: (s == 0).mean() * 100)
+                .sort_values("n", ascending=False).round(0))
+display(phase_height)
+
+fig, axes = plt.subplots(1, 2, figsize=(7.4, 3.0))
+df["HEIGHT"].dropna().clip(upper=6000).plot.hist(bins=60, ax=axes[0], color=TEAL)
+axes[0].set_title("Height (capped at 6,000 ft)"); axes[0].set_xlabel("feet"); axes[0].set_ylabel("strikes")
+df["SPEED"].dropna().clip(upper=350).plot.hist(bins=60, ax=axes[1], color=ORANGE)
+axes[1].set_title("Speed (capped at 350 kt)"); axes[1].set_xlabel("knots"); axes[1].set_ylabel("")
+plt.tight_layout(); plt.show()
+```
+
+**Interpretation.**
+
+* A height of **0 feet is not an error**. It makes up a very large share of the recorded heights, and the table shows it belongs to ground phases (take-off run, landing roll), where a bird on the runway is hit by an aircraft that is still on the ground. If I had treated zeros as "missing" or removed them as suspicious, I'd have deleted the most common situation.
+* The histograms show **heaping**: spikes at round numbers (50, 100, 200, 500, 1,000 feet; 120, 130, 140, 150 knots). These are estimates by people and not measurements, so I should treat the values as approximate, which matters for any analysis that bins them too finely.
+* There are very few physically implausible values. In this download no speed is above 600 knots (the fastest is 541, which is possible for a jet in cruise), so the speed check flags nothing, but I keep it in so that a newer download is checked too. Two heights are above 30,000 feet. I flag them, and don't delete the rows.
+
+```{python}
+df["implausible_speed"] = df["SPEED"] > 600
+df["implausible_height"] = df["HEIGHT"] > 30000
+df["height_ft"] = df["HEIGHT"].where(~df["implausible_height"])      # keep the number, blank the suspicious ones for modelling
+df["speed_kt"] = df["SPEED"].where(~df["implausible_speed"])
+print("Flagged:", int(df["implausible_speed"].sum()), "speeds,", int(df["implausible_height"].sum()), "heights")
+
+# Counts of birds are text categories ('1', '2-10', '11-100', 'More than 100'); make them an ordered scale.
+bucket_order = ["1", "2-10", "11-100", "More than 100"]
+for raw_col, new_col in [("NUM_STRUCK", "num_struck"), ("NUM_SEEN", "num_seen")]:
+    df[new_col] = pd.Categorical(df[raw_col].where(df[raw_col].isin(bucket_order)), categories=bucket_order, ordered=True)
+print(df["num_struck"].value_counts(dropna=False).sort_index().to_string())
+```
+
+Wildlife counts are stored as ranges ("2-10", "11-100", "More than 100"), not numbers. They are a natural **ordered category**, so I convert them to one. That keeps their order (so a comparison like "more than 10 birds" works) without pretending they are exact counts.
+
+### 5.2 Dropping columns: privacy, noise, and superseded copies
+
+A cleaned dataset isn't only about adding columns. Three kinds of columns should go.
+
+* **Personal information.** `REPORTED_NAME` and `REPORTED_TITLE` contain the name and job title of the person who filed the report. I don't need them for any analysis, and keeping a person's name in a file I might share is a risk with no benefit.
+* **Administrative or empty columns** such as `IMAGE`, `TRANSFER`, `BIRD_BAND_NUMBER` and `LUPDATE`.
+* **Superseded raw columns.** After Steps 1-4, columns like `LATITUDE` or `OPERATOR` have a clean counterpart, and keeping both invites accidentally using the dirty one. The raw table stays untouched in `raw`, so nothing is lost.
+
+```{python}
+privacy = ["REPORTED_NAME", "REPORTED_TITLE"]
+admin_noise = ["IMAGE", "TRANSFER", "BIRD_BAND_NUMBER", "LUPDATE"]
+superseded = ["INCIDENT_DATE", "TIME", "AIRPORT_ID", "LATITUDE", "LONGITUDE", "OPERATOR", "SPECIES",
+              "REMARKS", "remarks_clean", "HEIGHT", "SPEED", "NUM_STRUCK", "NUM_SEEN", "COMMENTS",
+              "COST_REPAIRS_INFL_ADJ", "COST_OTHER_INFL_ADJ", "AOS"]
+drop_cols = [c for c in privacy + admin_noise + superseded if c in df.columns]
+
+clean = df.drop(columns=drop_cols).copy()
+print(f"Columns: {raw.shape[1]} raw -> {clean.shape[1]} clean  (dropped {len(drop_cols)}, added {clean.shape[1] - (raw.shape[1] - len(drop_cols))})")
+assert not any(c in clean.columns for c in privacy), "personal data must not survive"
+```
+
+### 5.3 Data types
+
+The raw table has everything as a generic text column. Proper types are smaller, faster and also prevent mistakes: a category can only take the values it is allowed to, and a nullable integer keeps "unknown" distinct from zero.
+
+```{python}
+def optimise_types(frame: pd.DataFrame, max_categories: int = 1000) -> pd.DataFrame:
+    out = frame.copy()
+    for col in out.columns:
+        s = out[col]
+        if pd.api.types.is_bool_dtype(s) or isinstance(s.dtype, pd.CategoricalDtype):
+            continue
+        if pd.api.types.is_string_dtype(s) or s.dtype == object:
+            if s.nunique(dropna=True) <= max_categories:
+                out[col] = s.astype("category")
+        elif pd.api.types.is_integer_dtype(s):
+            out[col] = pd.to_numeric(s, downcast="integer")
+        elif pd.api.types.is_float_dtype(s):
+            non_null = s.dropna()
+            if len(non_null) and (non_null % 1 == 0).all() and non_null.abs().max() < 2**31:
+                out[col] = s.astype("Int32")           # whole numbers with gaps -> nullable integer
+    return out
+
+mem_before = raw.memory_usage(deep=True).sum() / 1e6
+clean = optimise_types(clean)
+mem_after = clean.memory_usage(deep=True).sum() / 1e6
+print(f"Memory: {mem_before:,.0f} MB (raw)  ->  {mem_after:,.0f} MB (clean)")
+print(clean.dtypes.astype(str).value_counts().to_string())
+```
+
+### 5.4 Final checks and saving
+
+Before saving, I run assertions for the things I decided in the earlier steps. They are not decoration: if somebody re-runs this notebook on a newer download of the database and one of these fails, it tells them exactly which assumption stopped being true.
+
+```{python}
+checks = {
+    "same number of rows as the raw file":                len(clean) == len(raw),
+    "INDEX_NR still identifies the multi-species records": clean["INDEX_NR"].nunique() == raw["INDEX_NR"].nunique(),
+    "no ZZZZ placeholder left in airport_id_clean":        not (clean["airport_id_clean"].astype(str) == "ZZZZ").any(),
+    "coordinates are numeric and in range":                clean["lat_clean"].dropna().between(-90, 90).all() and clean["lon_clean"].dropna().between(-180, 180).all(),
+    "damage_level_filled never overwrote a recorded value": (clean.loc[clean["DAMAGE_LEVEL"].notna(), "damage_level_filled"].astype(str)
+                                                              == clean.loc[clean["DAMAGE_LEVEL"].notna(), "DAMAGE_LEVEL"].astype(str)).all(),
+    "no cost was invented (cost_total_adj missing where both costs missing)": clean.loc[~(raw["COST_REPAIRS"].notna() | raw["COST_OTHER"].notna()), "cost_total_adj"].isna().all(),
+    "every species has a group":                          clean["species_group"].notna().all(),
+    "no personal-name columns":                           "REPORTED_NAME" not in clean.columns,
+}
+for name, ok in checks.items():
+    print(("PASS  " if ok else "FAIL  ") + name)
+assert all(checks.values())
+```
+
+```{python}
+OUT_DIR = Path("output"); OUT_DIR.mkdir(exist_ok=True)
+try:
+    clean.to_parquet(OUT_DIR / "faa_wildlife_strikes_clean.parquet", index=False)
+    saved = "faa_wildlife_strikes_clean.parquet"
+except ImportError:                                   # pyarrow not installed: fall back to csv
+    clean.to_csv(OUT_DIR / "faa_wildlife_strikes_clean.csv.gz", index=False)
+    saved = "faa_wildlife_strikes_clean.csv.gz"
+print("Saved:", OUT_DIR / saved, f"({(OUT_DIR / saved).stat().st_size / 1e6:.0f} MB)")
+```
+
+### Before / after at a glance
+
+```{python}
+def mixed_type_columns(frame):
+    return sum(1 for c in frame.columns if frame[c].dtype == object and frame[c].dropna().map(type).nunique() > 1)
+
+summary = pd.DataFrame([
+    ("Columns with mixed Python types",                 mixed_type_columns(raw),                      mixed_type_columns(clean)),
+    ("Whitespace-only 'values' in TIME",                int((raw["TIME"].astype(str).str.strip() == "").sum()), 0),
+    ("Distinct species labels / groups to analyse",     raw["SPECIES"].str.strip().nunique(),          clean["species_group"].nunique()),
+    ("Strikes with unknown damage (%)",                 round(raw["DAMAGE_LEVEL"].isna().mean() * 100, 1), round(clean["damage_level_filled"].isna().mean() * 100, 1)),
+    ("Placeholder airport 'ZZZZ' (rows)",               int((raw["AIRPORT_ID"] == "ZZZZ").sum()),     int((clean["airport_id_clean"].astype(str) == "ZZZZ").sum())),
+    ("Text cells in LATITUDE/LONGITUDE",                int((raw[["LATITUDE", "LONGITUDE"]].map(lambda v: isinstance(v, str))).sum().sum()),
+                                                        int(clean[["lat_clean", "lon_clean"]].map(lambda v: isinstance(v, str)).sum().sum())),
+    ("Operator names",                                  raw["OPERATOR"].str.strip().nunique(),        clean["operator_clean"].nunique()),
+    ("Columns that hold a person's name",               2, 0),
+    ("Memory (MB)",                                     round(mem_before), round(mem_after)),
+], columns=["Check", "Before", "After"], dtype=object).set_index("Check")
+summary = summary.map(lambda v: f"{v:,.1f}" if isinstance(v, float) and v % 1 else f"{int(v):,}")
+display(summary)
+```
+
+* * *
+## Payoff: what the cleaning makes possible
+
+I didn't do this project for its own sake. A good test of whether the cleaning was worth it is whether I can now answer a real question that I couldn't answer (or would have answered wrongly) with the raw table. The question: **which kinds of wildlife actually damage aircraft, and during which phase of flight?**
+
+With the raw data, someone would have grouped by 973 species labels, or counted a blank `DAMAGE_LEVEL` as "no damage". Now I can compare groups, using only strikes where the outcome is **known**, and show how many rows each estimate rests on.
+
+```{python}
+known = clean[clean["damaged_filled"].notna()].copy()
+known["damaged_filled"] = known["damaged_filled"].astype(bool)
+
+by_group = (known[known["species_group"] != "Unknown / unspecified"]
+            .groupby("species_group", observed=True)["damaged_filled"]
+            .agg(strikes="size", damage_rate=lambda s: s.mean() * 100)
+            .query("strikes >= 300").sort_values("damage_rate"))
+
+fig, ax = plt.subplots(figsize=(7.0, 4.0))
+ax.barh(by_group.index, by_group["damage_rate"], color=TEAL)
+for y, (rate, n) in enumerate(zip(by_group["damage_rate"], by_group["strikes"])):
+    ax.text(rate + 0.4, y, f"{rate:.0f}%  (n={n:,})", va="center", fontsize=7)
+ax.set_xlabel("% of strikes with known outcome that caused damage")
+ax.set_title("Damage rate by wildlife group (groups with at least 300 known outcomes)")
+ax.set_xlim(0, by_group["damage_rate"].max() * 1.25)
+plt.tight_layout(); plt.show()
+```
+
+**Interpretation.** Large animals sit at the top and small ones at the bottom. Deer and other large hoofed mammals damage the aircraft in about 87% of the strikes with a known outcome, vultures in about 60%, and waterfowl in about 48%; at the other end, swifts and swallows (1%), bats (1.3%) and songbirds (3%) rarely cause damage. That is the ordering physics predicts (a vulture or a deer carries far more energy than a swallow), and seeing it come out of the cleaned data is a reassuring sanity check that the species hierarchy and the damage column are working. It would not have been visible by looking at 973 separate labels, and each bar shows its sample size so that nobody mistakes a rate on 330 strikes for one on 38,000.
+
+Two caveats I want to be honest about. First, "known outcome" means the 65% of strikes where damage was recorded or inferred, and the unknown 34% may differ systematically (Step 1 showed blank damage is more common in recent years and at airports without a damage report). Second, the damage rate is a *rate among reported strikes*, and small, harmless strikes are the ones most likely to go unreported, so the true rate per strike is lower than shown.
+
+```{python}
+by_phase = (known.groupby("PHASE_OF_FLIGHT", observed=True)["damaged_filled"]
+            .agg(strikes="size", damage_rate=lambda s: s.mean() * 100)
+            .query("strikes >= 500").sort_values("damage_rate", ascending=False))
+display(by_phase.round(1))
+
+monthly = clean.groupby("INCIDENT_MONTH").size()
+fig, ax = plt.subplots(figsize=(6.4, 2.8))
+ax.bar(monthly.index, monthly.values, color=TEAL)
+ax.set_xticks(range(1, 13)); ax.set_xticklabels(list("JFMAMJJASOND"))
+ax.set_title("Strikes by month (all years, all reports)"); ax.set_ylabel("strikes")
+plt.tight_layout(); plt.show()
+```
+
+The phase table says that **en route** strikes are by far the most damaging (about 30% damaged), followed by climb (16%) and descent (14%), while approach, take-off run and landing roll sit between 6% and 9%. That fits the idea that strikes at altitude involve higher speeds and larger birds, though it also reflects *reporting*: a harmless en route strike is far less likely to be noticed and reported than one that leaves a dent. The monthly chart shows the well-known seasonal peak: August is the busiest month, July to October are all high, and January and February are the quietest. I'm not going to push the analysis further here, because the assignment is about preprocessing, but these three views were not possible from the raw table.
+
+* * *
+## Summary
+
+| Step | Problem found | What I did | Why |
+|---|---|---|---|
+| Housekeeping | 17 columns mixing numbers and text, blank-looking cells | Standardised to text, trimmed spaces, blanks to real `NaN` | Hidden missing values and silent type bugs |
+| 1. Missing values | Blank damage and cost vary by year and are not random | Kept blank as *unknown*, added `damaged`, `cost_status`, inflation-adjusted costs, flagged outliers, did **not** impute | Imputing would have invented data; outliers are real events |
+| 2. Species | 973 labels, 40% "Unknown", corrupted codes | Ordered, tested regex hierarchy into 19 groups | Makes group-level comparison possible |
+| 3. Remarks | Free text, 54% in capitals, staff notes mixed with narrative | Separated notes, parsed lab IDs, inferred "no damage" with validated rule and provenance | Adds information that exists nowhere else, with measured precision |
+| 4. Dates, places, operators | `ZZZZ` placeholder, malformed codes, text coordinates, spelling variants | Flags, separate `found_airport_id`, parsed coordinates, curated alias table, duplicates flagged | Trustworthy geography and counts |
+| 5. Types and pruning | Personal names, dirty types, implausible values | Dropped personal data, typed columns, flagged outliers, saved Parquet | Smaller, safer and reusable |
+
+## Limitations and what I would do next
+
+* **Voluntary reporting.** The FAA says that only a fraction of strikes are reported. All rates in this notebook are rates among *reported* strikes and should not be read as the true risk per flight.
+* **Unknown stays unknown.** About 34% of strikes still have no damage level, and 40% have no species. I didn't try to model them. A natural next step would be a classifier trained on known cases, but it should be validated carefully, because the missingness is not random.
+* **Rules, not ground truth.** The remarks rule has a measured precision of about 99%, which means roughly one inferred "no damage" in a hundred is probably wrong. That is why `damage_level_source` is kept.
+* **Taxonomy is approximate.** The 19 groups are my own grouping from common names, not an official taxonomy.
+* **Judgement calls are labelled.** Wherever I flagged and did not delete (outliers, possible duplicates, time conflicts), another analyst might reasonably choose differently, and the flags make that easy.
+
